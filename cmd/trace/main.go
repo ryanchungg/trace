@@ -312,6 +312,8 @@ func cli() int {
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "watch":
+			os.Exit(watchCLI(os.Args[2:]))
 		case "compare":
 			os.Exit(compareCLI(os.Args[2:]))
 		case "check":
