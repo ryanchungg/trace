@@ -41,11 +41,6 @@ func probe(
 ) (Result, error) {
 	result, err := traceRequest(ctx, client, target)
 	annotateTrace(result.Trace, client, target, err)
-
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "DEBUG request error: %v\n", err)
-	}
-
 	return result, err
 }
 
