@@ -19,10 +19,14 @@ type PhaseTiming struct {
 }
 
 type RequestTrace struct {
-	Phases   []PhaseTiming `json:"phases"`
-	Peer     string        `json:"peer,omitempty"`
-	Reused   bool          `json:"reused"`
-	Protocol string        `json:"protocol,omitempty"`
+	Phases     []PhaseTiming `json:"phases"`
+	Peer       string        `json:"peer,omitempty"`
+	Reused     bool          `json:"reused"`
+	Protocol   string        `json:"protocol,omitempty"`
+	ProxyKnown bool          `json:"proxy_known"`
+	ProxyUsed  bool          `json:"proxy_used"`
+	ErrorStage string        `json:"error_stage,omitempty"`
+	ErrorKind  string        `json:"error_kind,omitempty"`
 }
 
 type activePhase struct {

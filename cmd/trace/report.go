@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const reportSchemaVersion = 1
+const reportSchemaVersion = 2
 const maxReportSize = 2 * 1024 * 1024
 
 type ReportConfig struct {
@@ -134,6 +134,10 @@ func buildReport(
 		if sample.Err != nil {
 			saved.Outcome = "failed"
 			saved.ErrorKind = "request_error"
+			if sample.Result.Trace != nil &&
+				sample.Result.Trace.ErrorKind != "" {
+				saved.ErrorKind = sample.Result.Trace.ErrorKind
+			}
 
 			if errors.Is(sample.Err, context.DeadlineExceeded) {
 				saved.ErrorKind = "timeout"
@@ -291,6 +295,19 @@ func writeReport(w io.Writer, report SavedReport, format string) error {
 
 		if sample.Trace == nil {
 			continue
+		}
+		if sample.Trace.ProxyKnown {
+			appendLine("  HTTP proxy configured: %t", sample.Trace.ProxyUsed)
+		} else {
+			appendLine("  HTTP proxy configuration: unknown")
+		}
+
+		if sample.Trace.ErrorKind != "" {
+			appendLine(
+				"  Failure stage: %s; category: %s",
+				sample.Trace.ErrorStage,
+				sample.Trace.ErrorKind,
+			)
 		}
 
 		if sample.Trace.Peer != "" {

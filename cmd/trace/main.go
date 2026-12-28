@@ -39,7 +39,14 @@ func probe(
 	client *http.Client,
 	target string,
 ) (Result, error) {
-	return traceRequest(ctx, client, target)
+	result, err := traceRequest(ctx, client, target)
+	annotateTrace(result.Trace, client, target, err)
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "DEBUG request error: %v\n", err)
+	}
+
+	return result, err
 }
 
 // run executes one probe at a time.
@@ -235,16 +242,8 @@ func cli() int {
 	defer cancel()
 
 	// Fresh connections keep samples from silently sharing a connection.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DisableKeepAlives = true
-	defer transport.CloseIdleConnections()
-
-	client := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := newDiagnosticClient()
+	defer client.CloseIdleConnections()
 
 	fmt.Fprintf(os.Stderr, "Running up to %d samples...\n", *samples)
 

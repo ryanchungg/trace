@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -208,19 +207,8 @@ func watchCLI(args []string) int {
 
 	watchDeadline, _ := ctx.Deadline()
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DisableKeepAlives = true
-	defer transport.CloseIdleConnections()
-
-	client := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(
-			req *http.Request,
-			via []*http.Request,
-		) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := newDiagnosticClient()
+	defer client.CloseIdleConnections()
 
 	window := reportWindow{limit: *windowSize}
 	cycles := 0
