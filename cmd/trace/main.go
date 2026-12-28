@@ -282,13 +282,16 @@ func cli() int {
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "family":
+			os.Exit(familyCLI(os.Args[2:]))
+
 		case "watch":
 			os.Exit(watchCLI(os.Args[2:]))
+
 		case "compare":
 			os.Exit(compareCLI(os.Args[2:]))
+
 		case "check":
-			// Keep the existing flag-based check implementation.
-			// Removing this word lets flag.Parse process the flags.
 			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
 		}
 	}
