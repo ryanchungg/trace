@@ -223,7 +223,13 @@ func cli() int {
 		"maximum duration of one request")
 	deadline := flag.Duration("deadline", 30*time.Second,
 		"maximum duration of the whole run")
+	format := flag.String("format", "text", "output format: text or json")
+	savePath := flag.String("save", "", "save a JSON report without overwriting")
 	flag.Parse()
+	if *format != "text" && *format != "json" {
+		fmt.Fprintln(os.Stderr, "--format must be text or json")
+		return 2
+	}
 
 	if flag.NArg() != 1 ||
 		*samples < 1 || *samples > 100 ||
@@ -266,8 +272,28 @@ func cli() int {
 
 	fmt.Fprintf(os.Stderr, "Running up to %d samples...\n", *samples)
 
+	startedAt := time.Now()
 	report := run(ctx, client, target, *samples, *interval, *timeout)
-	printReport(os.Stdout, report)
+
+	saved := buildReport(target, startedAt, ReportConfig{
+		Samples:    *samples,
+		IntervalUS: interval.Microseconds(),
+		TimeoutUS:  timeout.Microseconds(),
+		DeadlineUS: deadline.Microseconds(),
+	}, report)
+
+	if err := writeReport(os.Stdout, saved, *format); err != nil {
+		fmt.Fprintln(os.Stderr, "Write report:", err)
+		return 2
+	}
+
+	if *savePath != "" {
+		if err := saveReport(*savePath, saved); err != nil {
+			fmt.Fprintln(os.Stderr, "Save report:", err)
+			return 2
+		}
+		fmt.Fprintln(os.Stderr, "Saved report:", *savePath)
+	}
 
 	if signalCtx.Err() != nil {
 		return 130
@@ -284,5 +310,43 @@ func cli() int {
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "compare":
+			os.Exit(compareCLI(os.Args[2:]))
+		case "check":
+			// Keep the existing flag-based check implementation.
+			// Removing this word lets flag.Parse process the flags.
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+		}
+	}
+
 	os.Exit(cli())
+}
+
+func compareCLI(args []string) int {
+	if len(args) != 2 {
+		fmt.Fprintln(os.Stderr,
+			"Usage: trace compare <before.json> <after.json>")
+		return 2
+	}
+
+	before, err := loadReport(args[0])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Read before report:", err)
+		return 2
+	}
+
+	after, err := loadReport(args[1])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Read after report:", err)
+		return 2
+	}
+
+	if err := compareReports(os.Stdout, before, after); err != nil {
+		fmt.Fprintln(os.Stderr, "Compare:", err)
+		return 2
+	}
+
+	return 0
 }
