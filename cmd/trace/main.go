@@ -18,6 +18,7 @@ type Result struct {
 	StatusCode int
 	BytesRead  int64
 	Elapsed    time.Duration
+	Trace      *RequestTrace
 }
 
 type Sample struct {
@@ -33,37 +34,12 @@ type Run struct {
 	StopErr   error
 }
 
-func probe(ctx context.Context, client *http.Client, target string) (Result, error) {
-	start := time.Now()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return Result{}, fmt.Errorf("create request: %w", err)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return Result{Elapsed: time.Since(start)},
-			fmt.Errorf("send request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	bytesRead, err := io.Copy(
-		io.Discard,
-		io.LimitReader(resp.Body, 64*1024),
-	)
-
-	result := Result{
-		StatusCode: resp.StatusCode,
-		BytesRead:  bytesRead,
-		Elapsed:    time.Since(start),
-	}
-
-	if err != nil {
-		return result, fmt.Errorf("read response: %w", err)
-	}
-
-	return result, nil
+func probe(
+	ctx context.Context,
+	client *http.Client,
+	target string,
+) (Result, error) {
+	return traceRequest(ctx, client, target)
 }
 
 // run executes one probe at a time.

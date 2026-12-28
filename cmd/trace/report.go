@@ -27,12 +27,13 @@ type ReportConfig struct {
 }
 
 type SavedSample struct {
-	Number     int    `json:"number"`
-	Outcome    string `json:"outcome"`
-	StatusCode int    `json:"status_code,omitempty"`
-	BytesRead  int64  `json:"bytes_read"`
-	ElapsedUS  int64  `json:"elapsed_us"`
-	ErrorKind  string `json:"error_kind,omitempty"`
+	Number     int           `json:"number"`
+	Outcome    string        `json:"outcome"`
+	StatusCode int           `json:"status_code,omitempty"`
+	BytesRead  int64         `json:"bytes_read"`
+	ElapsedUS  int64         `json:"elapsed_us"`
+	ErrorKind  string        `json:"error_kind,omitempty"`
+	Trace      *RequestTrace `json:"trace,omitempty"`
 }
 
 type Finding struct {
@@ -127,6 +128,7 @@ func buildReport(
 			StatusCode: sample.Result.StatusCode,
 			BytesRead:  sample.Result.BytesRead,
 			ElapsedUS:  sample.Result.Elapsed.Microseconds(),
+			Trace:      sample.Result.Trace,
 		}
 
 		if sample.Err != nil {
@@ -258,8 +260,8 @@ func writeReport(w io.Writer, report SavedReport, format string) error {
 		return encoder.Encode(report)
 	}
 
-	// Render into memory, then return any actual output-write error.
 	var output []byte
+
 	appendLine := func(format string, args ...any) {
 		output = fmt.Appendf(output, format+"\n", args...)
 	}
@@ -270,35 +272,99 @@ func writeReport(w io.Writer, report SavedReport, format string) error {
 		elapsed := time.Duration(sample.ElapsedUS) * time.Microsecond
 
 		if sample.Outcome == "successful" {
-			appendLine("Sample %d: HTTP %d, %s, %d bytes read",
-				sample.Number, sample.StatusCode,
-				elapsed.Round(time.Millisecond), sample.BytesRead)
+			appendLine(
+				"Sample %d: HTTP %d, %s, %d bytes read",
+				sample.Number,
+				sample.StatusCode,
+				elapsed,
+				sample.BytesRead,
+			)
 		} else {
-			appendLine("Sample %d: %s after %s (%s)",
-				sample.Number, sample.Outcome,
-				elapsed.Round(time.Millisecond), sample.ErrorKind)
+			appendLine(
+				"Sample %d: %s after %s (%s)",
+				sample.Number,
+				sample.Outcome,
+				elapsed,
+				sample.ErrorKind,
+			)
+		}
+
+		if sample.Trace == nil {
+			continue
+		}
+
+		if sample.Trace.Peer != "" {
+			appendLine(
+				"  Peer: %s; connection reused: %t",
+				sample.Trace.Peer,
+				sample.Trace.Reused,
+			)
+		}
+
+		if sample.Trace.Protocol != "" {
+			appendLine("  Protocol: %s", sample.Trace.Protocol)
+		}
+
+		for _, phase := range sample.Trace.Phases {
+			duration := "n/a"
+
+			if phase.DurationUS != nil {
+				duration = (time.Duration(*phase.DurationUS) *
+					time.Microsecond).String()
+			}
+
+			if phase.Detail == "" {
+				appendLine(
+					"  %-14s %-11s %s",
+					phase.Name,
+					phase.State,
+					duration,
+				)
+			} else {
+				appendLine(
+					"  %-14s %-11s %s (%s)",
+					phase.Name,
+					phase.State,
+					duration,
+					phase.Detail,
+				)
+			}
 		}
 	}
 
 	s := report.Summary
+
 	appendLine("\nSummary")
-	appendLine("Requested: %d; started: %d; never started: %d",
-		s.Requested, s.Started, s.NeverStarted)
-	appendLine("Successful: %d; failed: %d; canceled: %d",
-		s.Successful, s.Failed, s.Canceled)
+	appendLine(
+		"Requested: %d; started: %d; never started: %d",
+		s.Requested,
+		s.Started,
+		s.NeverStarted,
+	)
+	appendLine(
+		"Successful: %d; failed: %d; canceled: %d",
+		s.Successful,
+		s.Failed,
+		s.Canceled,
+	)
 
 	if s.MedianUS != nil {
-		appendLine("Successful-sample latency (n=%d): median %s, range %s to %s",
+		appendLine(
+			"Successful-sample latency (n=%d): median %s, range %s to %s",
 			s.Successful,
 			time.Duration(*s.MedianUS)*time.Microsecond,
 			time.Duration(*s.MinimumUS)*time.Microsecond,
-			time.Duration(*s.MaximumUS)*time.Microsecond)
+			time.Duration(*s.MaximumUS)*time.Microsecond,
+		)
 	}
 
 	appendLine("Run state: %s", report.StopReason)
 
 	if len(report.Findings) == 0 {
-		appendLine("\nNo diagnostic rule matched. This does not prove the connection is healthy.")
+		appendLine(
+			"\nNo diagnostic rule matched. " +
+				"This does not prove the connection is healthy.",
+		)
 	}
 
 	for _, finding := range report.Findings {
