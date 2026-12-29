@@ -1,174 +1,246 @@
 # Trace
 
-A free, local network diagnostic CLI that helps explain why a connection is slow or failing.
+**See where a connection spends its time—and where it fails.**
 
-Trace is being built in Go to observe DNS resolution, TCP connection attempts, TLS negotiation, and HTTP responses. The goal is to replace scattered timing commands with a readable report: what happened, which observations support the finding, and what to check next.
+Trace is a local network diagnostic CLI written in Go. It records DNS lookups, TCP connection attempts, TLS handshakes, and HTTP response timing, then turns those observations into readable reports. Check an API, monitor intermittent failures, compare saved runs, or investigate differences between IPv4 and IPv6.
 
-**Status: planning stage.** This repository currently contains the project plan. The commands and output below describe intended behavior and are not available yet.
+No account, hosted backend, or paid API required.
 
-## What Trace will do
+## Features
 
-- Break an HTTP/HTTPS request into observable network stages.
-- Repeat probes to distinguish recurring behavior from a single unusual result.
-- Report failures with their observed stage and supporting evidence.
-- Save local JSON reports and compare equivalent runs before and after a change.
-- Eventually monitor intermittent problems and compare IPv4/IPv6 or fresh/reused connections.
+- **Request tracing:** inspect DNS, TCP, TLS, response waiting, and body-read timing, including individual connection attempts and the selected peer.
+- **Repeated checks:** collect samples with per-request and overall deadlines, success counts, and median/range summaries.
+- **Failure classification:** distinguish DNS errors, refused connections, certificate verification failures, body-read errors, and timeouts when the evidence supports it.
+- **Watch mode:** scheduled checks with bounded history, skipped-cycle tracking, optional JSONL recording, and graceful cancellation.
+- **Before/after comparisons:** compare saved reports for the same target with matching settings, platform, and Go version.
+- **IPv4/IPv6 experiments:** alternate which address family goes first while preserving the hostname and normal HTTPS certificate verification.
+- **Evidence-based findings:** explain timeouts, mixed outcomes, HTTP error responses, and address-family mismatches using deterministic rules.
 
-For example, if DNS resolution is consistently slow but connections complete quickly afterward, Trace should report that DNS contributed most of the observed delay. It should not claim that the ISP is at fault without evidence.
+## Quick start
 
-## Planned usage
+Install the Go version specified in [`go.mod`](go.mod) or a compatible newer version, then build from source:
 
-```sh
-trace check https://example.com
-trace check https://example.com --samples 10 --save before.json
-trace check https://example.com --format json
-trace compare before.json after.json
+```bash
+git clone https://github.com/ryanchungg/trace.git
+cd trace
+mkdir -p bin
+go build -trimpath -o bin/trace ./cmd/trace
+./bin/trace check --samples 3 https://example.com
 ```
 
-Example report with illustrative measurements:
+**Place flags before the URL.** Examples below assume you are in the repository root.
 
-| Stage | Median duration | Result |
-| --- | ---: | --- |
-| DNS lookup | 820 ms | Observed in 5 samples |
-| TCP connection | 24 ms | Successful |
-| TLS handshake | 38 ms | Successful |
-| Request written to first response byte | 62 ms | Successful |
+## Usage
 
-> DNS resolution contributed most of the measured delay. Connection setup and HTTPS negotiation were consistently faster. Repeat on another network to help narrow down the cause.
+### Check a connection
 
-Trace will measure a bounded HTTP exchange, not load a complete page in a browser. It will not execute JavaScript or download every page asset.
+```bash
+./bin/trace check --samples 5 --timeout 5s --deadline 30s https://example.com
+```
 
-## How it works
+A single-sample report looks like this, with illustrative timings:
 
-Trace runs as one process on the user's computer. No hosted backend, account, or database server is required.
+```text
+Target: https://example.com
+Sample 1: HTTP 200, 68.473ms, 577 bytes read
+  HTTP proxy configured: false
+  Peer: 104.20.23.154:443; connection reused: false
+  Protocol: HTTP/1.1
+  dns            observed    17.732ms
+  tcp            observed    7.534ms (tcp 104.20.23.154:443)
+  tls            observed    28.976ms
+  response_wait  observed    13.231ms
+  body           observed    91µs
+```
+
+| Measurement | Meaning |
+| --- | --- |
+| `dns` | Observed hostname-resolution duration. |
+| `tcp` | A connection attempt, including its address and outcome. |
+| `tls` | TLS handshake duration and outcome. |
+| `response_wait` | Time from successful request-write notification to the first response byte, when both events are observed in that order. |
+| `body` | Time spent reading the response, up to the 64 KiB bound. |
+
+Reports distinguish observed, failed, skipped, and unavailable phases. Missing measurements are never inserted as zero-duration successes. Events can overlap, so phase durations are not guaranteed to add up exactly to total elapsed time.
+
+### Save and compare reports
+
+```bash
+./bin/trace check --samples 5 --save /tmp/trace-before.json https://example.com
+./bin/trace check --samples 5 --save /tmp/trace-after.json https://example.com
+./bin/trace compare /tmp/trace-before.json /tmp/trace-after.json
+```
+
+For a before/after experiment, repeat the exact URL and settings after making the change you want to investigate. Comparisons show success counts, run states, and successful-sample median latency. Existing report files are not overwritten.
+
+To print structured output instead:
+
+```bash
+./bin/trace check --format json https://example.com
+```
+
+### Monitor over time
+
+```bash
+./bin/trace watch --interval 5s --duration 10m --window 20 https://example.com
+```
+
+Watch mode schedules cycles without overlapping them. If a cycle runs past a scheduled start, Trace skips that opportunity rather than building a backlog. The final summary reports total cycles and request counts for the retained window. Press Ctrl+C to stop and print a partial summary.
+
+Record each cycle to a new, size-bounded JSONL file:
+
+```bash
+./bin/trace watch --interval 5s --duration 10m \
+  --record /tmp/trace-watch.jsonl --max-bytes 10485760 \
+  https://example.com
+```
+
+### Compare IPv4 and IPv6
+
+```bash
+./bin/trace family --samples 3 https://example.com
+```
+
+Each round checks both families, reversing the order on alternate rounds. Trace produces detailed reports for each family and a combined summary. For example:
+
+```text
+Address-family comparison
+ipv4: 3/3 started requests succeeded; median 101.582ms
+ipv6: 0/3 started requests succeeded; median unavailable
+
+Finding: ipv4 succeeded, but none of the started ipv6 requests succeeded.
+Inspect the failed phases; this does not establish the responsible component.
+```
+
+The command requires a hostname and a known direct connection rather than an applicable HTTP proxy. The address family is selected at dialing time; the original hostname is retained for HTTP routing and TLS verification.
+
+Export the experiment as JSON:
+
+```bash
+./bin/trace family --samples 3 --format json https://example.com > /tmp/trace-family.json
+```
+
+### Inspect the build
+
+```bash
+./bin/trace version
+```
+
+This prints the version, commit, Go version, and platform. Local builds default to `dev` and `unknown`; CI builds embed their commit ID.
+
+## Command defaults
+
+| Setting | `check` | `watch` | `family` |
+| --- | --- | --- | --- |
+| Samples | 5 | 1 per cycle | 3 per address family |
+| Request timeout | 5 seconds | 5 seconds | 5 seconds |
+| Overall/cycle deadline | 30 seconds overall | 30 seconds per cycle | 30 seconds overall |
+| Interval | 250 ms between requests | 30 seconds between scheduled cycle starts | 250 ms between paired rounds |
+| Watch duration | — | 10 minutes | — |
+| Retained history | Current run | 20 recent cycles | Current experiment |
+
+Watch recording defaults to a 10 MiB file cap. Requests use fresh HTTP/1.1 connections, normal certificate verification, a bounded response read, and no redirect following. Fresh connections do not imply uncached DNS.
+
+## Reading the results
+
+- **Successful** means the bounded HTTP exchange completed. A received HTTP 503 is a successful exchange with an HTTP-error finding, distinct from a connection failure.
+- **Run state: complete** means execution finished; inspect success/failure counts separately.
+- **Medians and ranges** include successful samples only. Failed and canceled requests remain visible in the counts and individual observations.
+- **Unknown failure stage** means the available evidence does not support a more specific classification.
+- **No diagnostic rule matched** means no current rule fired, not that every aspect of the connection was validated.
+- **Proxy and VPN behavior:** checks follow applicable OS routing and HTTP proxy configuration. Proxy presence is reported; VPN routing is not inferred from proxy settings.
+
+The three output formats serve different purposes:
+
+| Output | Format | Consumer |
+| --- | --- | --- |
+| Saved `check` report | Versioned JSON, schema 2 | `trace compare` or external tooling |
+| Watch recording | JSONL, one report per line | External tooling or scripts |
+| Family experiment | JSON comparison document | External tooling or scripts |
+
+`compare` accepts individual check reports. Hostnames, paths, and peer addresses remain visible in reports; URL query values and fragments are omitted from the displayed target. The target fingerprint supports exact-URL matching and is not encryption or anonymization. Response bodies are not stored.
+
+## Under the hood
+
+Trace runs in one local process and uses Go's standard library without third-party Go dependencies.
 
 | Component | Responsibility |
 | --- | --- |
-| CLI | Validate URLs and flags, handle signals, choose the exit status. |
-| Runner | Schedule probes, enforce deadlines, collect partial results, and join workers. |
-| Probe | Make a real HTTP request and record synchronized trace events. |
-| Analyzer | Compute statistics and apply evidence-based diagnostic rules. |
-| Reporter | Produce readable terminal output or structured JSON. |
-| Store | Read and safely save versioned local reports. |
-| Failure lab | Reproduce controlled failures for tests and demonstrations. |
+| [`main.go`](cmd/trace/main.go) | Command dispatch, sequential sampling, contexts, and partial results. |
+| [`tracing.go`](cmd/trace/tracing.go) | HTTP trace callbacks, per-attempt measurements, synchronized recording, and frozen snapshots. |
+| [`client.go`](cmd/trace/client.go) | Shared transport policy, proxy inspection, skip reasons, and typed error classification. |
+| [`report.go`](cmd/trace/report.go) | Statistics, deterministic findings, report rendering, versioned JSON, safe saves, and comparisons. |
+| [`watch.go`](cmd/trace/watch.go) | Scheduled cycles, bounded history, and size-limited recording. |
+| [`family.go`](cmd/trace/family.go) | Paired IPv4/IPv6 experiments and comparative findings. |
 
-The runner starts a probe. The probe uses Go's HTTP client with tracing hooks to record lookup, connection, handshake, and response events. It reads a limited part of the response, closes resources, and returns a finalized observation snapshot. The analyzer works only on those observations and never makes its own network requests.
+Each request receives a deadline-bound context. Trace callbacks record events under a mutex, and final snapshots are isolated from late callbacks. Analysis runs on collected observations. Findings are rule-based and require no language model or external inference API.
 
-## Technology
+## Development and testing
 
-| Area | Planned choice |
+```bash
+gofmt -w ./cmd
+go vet ./...
+go test -count=1 -timeout 30s ./...
+go test -race -count=1 -timeout 60s ./...
+```
+
+Tests use loopback fixtures for delayed headers, stalled bodies, certificate verification errors, cancellation, connection attempts, report handling, and address-family behavior. The IPv6 listener test skips when IPv6 loopback is unavailable. Public internet access is not required for the normal test suite.
+
+For a manual demo, start the fixture server in a separate terminal:
+
+```bash
+go run ./cmd/testserver
+```
+
+Then exercise success, a delayed response, a timeout, and an HTTP error:
+
+```bash
+./bin/trace check --samples 1 http://127.0.0.1:8080/fast
+./bin/trace check --samples 1 http://127.0.0.1:8080/slow
+./bin/trace check --samples 1 --timeout 1s http://127.0.0.1:8080/slow
+./bin/trace check --samples 1 http://127.0.0.1:8080/unavailable
+```
+
+## Performance and resource validation
+
+Local validation was performed on an Apple M3, macOS arm64, with Go 1.27.5.
+
+| Check | Observed result |
 | --- | --- |
-| Language | Go, with the selected supported release pinned in `go.mod` and CI. |
-| Command interface | Cobra. |
-| Networking | `net`, `net/http`, `net/http/httptrace`, and normal TLS verification. |
-| Concurrency and cancellation | Goroutines, channels, `sync`, `context`, and `os/signal`. |
-| Reports | `encoding/json`, local files, and plain terminal tables. |
-| Tests | `testing`, `net/http/httptest`, and controlled local fixtures. |
-| Performance | Go benchmarks, `runtime/pprof`, and the race detector. |
-| Automation | GitHub Actions for checks and supported-platform builds. |
-| Optional advanced lab | An isolated Linux environment with `tc netem`. |
+| Healthy-endpoint soak | 30 minutes, 1,800 cycles, zero failed/canceled requests, zero skipped starts. |
+| Bounded history | Final watch window retained 20 cycles. |
+| Resident memory snapshots | Approximately 5.75–6.80 MiB across four readings during that run. |
+| Open file descriptors | 6 at each sampled reading. |
+| Cancellation cleanup | 200 canceled requests verified to release their probes and server handlers. |
+| Automatic shutdown | Exit status 0 after the healthy soak test. |
 
-## Measurement principles
+These results describe the tested local workload, not a universal latency or leak-freedom guarantee.
 
-- **Record evidence before drawing conclusions.** Findings include observations, limitations, and a next step.
-- **Missing is not zero.** Skipped or unavailable stages must not appear as instant successes.
-- **Preserve connection attempts.** IPv4/IPv6 attempts can overlap; one global TCP timestamp is insufficient.
-- **Treat callbacks as concurrent.** Protect recorder state and make snapshots safe from late callbacks.
-- **Do not force timings into a sum.** Overlapping events and transport behavior can prevent a clean additive breakdown.
-- **Separate HTTP status from connection failure.** Receiving HTTP 503 is different from failing to connect.
-- **Call failures what they are.** Failed requests are not a direct measurement of packet loss.
-- **Respect existing networking.** Requests follow applicable OS routing and configured proxy behavior. A VPN changes the observed path; it is not automatically the cause of a failure.
-- **Limit work.** Bound request duration, response reads, concurrency, and retained history.
+Run the benchmarks:
 
-## Initial scope and defaults
+```bash
+go test ./cmd/trace -run '^$' \
+  -bench 'Benchmark(LocalProbe|TraceRecorder|ReportJSON)$' \
+  -benchmem -benchtime=2s -count=3
+```
 
-Version 0.1 will check one explicit HTTP/HTTPS URL, make GET requests without supplied credentials, and use fresh HTTP/1.1 connections. Fresh connections do not guarantee uncached DNS.
+`BenchmarkLocalProbe` includes both the client and local server, fresh-connection handling, tracing, and response reading. The recorder and JSON benchmarks isolate smaller operations. Fixed-3,000-request CPU and allocation profiling runs were also completed as part of local validation.
 
-| Setting | Initial design default |
-| --- | --- |
-| Samples | 5, with a configurable range of 1–100. |
-| Per-target concurrency | 1. |
-| Gap between samples | 250 ms after completion. |
-| Overall deadline | 30 seconds. |
-| Per-probe deadline | 5 seconds, including the bounded body read. |
-| Response read limit | 64 KiB. |
-| Redirects | Report without following. |
-| Persistence | Save only when explicitly requested. |
+For bounded profiling:
 
-These are proposed defaults to validate, not measured performance guarantees. JSON will use explicit duration units and schema versions. Reports will omit response bodies, credentials, and URL query values. Hostnames and addresses may still be sensitive when sharing a report.
+```bash
+mkdir -p profiles
+go test ./cmd/trace -run '^$' -bench '^BenchmarkLocalProbe$' \
+  -benchtime=3000x -count=1 -cpuprofile profiles/cpu.prof \
+  -o profiles/trace-cpu.test \
+  && go tool pprof -top profiles/trace-cpu.test profiles/cpu.prof
+```
 
-Version 0.1 will not include packet capture, traceroute, bandwidth tests, gaming telemetry, automatic network changes, or AI diagnoses. It cannot conclusively identify the responsible ISP, router, or remote component from HTTP observations alone.
+The [CI workflow](.github/workflows/ci.yml) runs formatting checks, vet, tests, race checks, and native builds on macOS and Ubuntu. It packages executables with SHA-256 checksums as downloadable [Actions artifacts](https://github.com/ryanchungg/trace/actions).
 
-## Milestones
+## What's next
 
-### M0: Foundations and measurement contract
-
-**Goal:** build one tiny local request experiment and define what the measurements mean before implementing the diagnostic engine.
-
-- Initialize the Go module and a minimal CLI entry point.
-- Learn the Go primitives needed here: structs, errors, interfaces, `defer`, goroutines, channels, and contexts.
-- Start a local HTTP server and make one timed request against it.
-- Write `docs/measurement-contract.md`: phase definitions, duration units, missing states, deadlines, and completion counts.
-- Add a local smoke test that does not depend on public internet access.
-
-**Done when:** the project builds, the local smoke test passes, and the contract distinguishes a received HTTP error response from a transport failure. Cancellation and body-read deadlines should be understood before adding parallel execution.
-
-### M1: One correctly traced request
-
-Implement the `check` command, synchronized trace recording, connection-attempt tracking, bounded body reads, and structured errors. Build local fixtures for success, delayed headers, stalled bodies, and TLS verification failure.
-
-**Done when:** the fixtures are classified correctly, skipped phases stay explicit, and callbacks cannot race with the final report.
-
-### M2: Repeated probes and reliable shutdown
-
-Add samples, spacing, deadlines, summaries, Ctrl+C, and partial results.
-
-**Done when:** short runs report accurate counts and cancellation cleans up work without hanging or sustained resource growth.
-
-### M3: Explain, save, and compare
-
-Add deterministic findings, versioned JSON, safe no-overwrite saves, and compatible before/after comparisons.
-
-**Done when:** a new user can reproduce the local failure demo, save a sanitized report, and understand the observations. This is the first useful release.
-
-### M4: Watch mode
-
-Add intermittent monitoring with bounded retention, no overlapping cycles by default, and predictable shutdown.
-
-### M5: Deeper connection experiments
-
-Start with explicit IPv4/IPv6 comparisons, preserving the hostname and normal certificate verification. Connection reuse and HTTP/2 can follow as separately labeled experiment modes.
-
-### M6: Profile and distribute
-
-Measure CPU, allocations, memory trends, and cancellation behavior on reproducible local workloads. Test macOS and Linux builds and publish release binaries with installation instructions. Record real evidence before claiming speedups or scale.
-
-## Testing strategy
-
-Normal tests will use loopback servers and ephemeral ports. Public internet checks will be optional smoke tests, not CI dependencies.
-
-| Scenario | Expected observation |
-| --- | --- |
-| Delayed response headers | Delay or timeout before headers complete. |
-| Headers arrive, body stalls | Body-read failure rather than header timeout. |
-| Certificate cannot be verified | TLS verification failure with verification still enabled. |
-| HTTP 503 | HTTP response received; distinct from connection failure. |
-| Response exceeds the read cap | Bounded read with no false claim of full completion. |
-| Cancellation during a request | Partial report and clean worker shutdown. |
-| Missing or late trace events | Safe snapshots and explicit unavailable measurements. |
-| Incompatible saved reports | Clear comparison error rather than misleading numbers. |
-
-Timing tests will allow scheduler tolerance. Optional Linux network-emulation tests will run separately in an isolated lab.
-
-## References
-
-- [Go HTTP tracing](https://pkg.go.dev/net/http/httptrace)
-- [HTTP transport configuration](https://pkg.go.dev/net/http#Transport)
-- [Context deadlines and cancellation](https://pkg.go.dev/context)
-- [Local HTTP test servers](https://pkg.go.dev/net/http/httptest)
-- [Go race detector](https://go.dev/doc/articles/race_detector)
-- [Cobra](https://github.com/spf13/cobra)
-
-## Development
-
-Implementation has not started, so there are no installation or run instructions yet. The first task is M0: one working local request and a clear measurement contract.
+- Broader platform coverage and installation packaging.
+- Richer stage-aware findings, including more actionable routing-error categories.
+- Explicit connection-reuse and HTTP/2 experiments.
+- Further controlled performance investigation and cross-platform resource testing.
