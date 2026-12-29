@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Show environment
+        run: |
+          go version
+          go env GOOS GOARCH
+
+      - name: Check formatting
+        shell: bash
+        run: |
+          unformatted="$(gofmt -l ./cmd)"
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 -timeout 60s ./...
+
+      - name: Race detector
+        run: go test -race -count=1 -timeout 90s ./...
+
+      - name: Build
+        shell: bash
+        run: |
+          mkdir -p dist
+          go build -trimpath \
+            -ldflags "-X main.version=dev -X main.commit=$GITHUB_SHA" \
+            -o dist/trace ./cmd/trace
+          ./dist/trace version
+
+      - name: Package
+        shell: bash
+        run: |
+          trace_os="$(go env GOOS)"
+          trace_arch="$(go env GOARCH)"
+          trace_archive="trace_${trace_os}_${trace_arch}.tar.gz"
+          tar -czf "dist/$trace_archive" -C dist trace
+          (
+            cd dist
+            shasum -a 256 "$trace_archive" > "$trace_archive.sha256"
+          )
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: trace-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14

@@ -25,6 +25,7 @@ type FamilyComparison struct {
 	StartedAt time.Time      `json:"started_at"`
 	Order     string         `json:"order"`
 	Results   []FamilyResult `json:"results"`
+	Findings  []string       `json:"findings"`
 }
 
 func newFamilyClient(family string) (*http.Client, error) {
@@ -39,7 +40,6 @@ func newFamilyClient(family string) (*http.Client, error) {
 		return nil, fmt.Errorf("unsupported address family: %s", family)
 	}
 
-	// Retain our existing HTTP/1.1 and fresh-connection policy.
 	client := newDiagnosticClient()
 	transport := client.Transport.(*http.Transport)
 
@@ -50,16 +50,13 @@ func newFamilyClient(family string) (*http.Client, error) {
 		_ string,
 		address string,
 	) (net.Conn, error) {
-		// Keep address as hostname:port.
-		// The dialer resolves addresses for the selected family.
 		return dialer.DialContext(ctx, network, address)
 	}
 
 	return client, nil
 }
 
-// Run one sample per family in each round.
-// Reverse the order every round instead of always testing IPv4 first.
+// Alternate which family goes first in each paired round.
 func runFamilyExperiment(
 	ctx context.Context,
 	clients [2]*http.Client,
@@ -100,7 +97,6 @@ experiment:
 				break experiment
 			}
 
-			// Reuse existing timeout and cancellation behavior.
 			single := run(
 				ctx,
 				clients[index],
@@ -126,7 +122,6 @@ experiment:
 		}
 	}
 
-	// Mark families that were interrupted or never got to finish.
 	if err := ctx.Err(); err != nil {
 		for index := range results {
 			if len(results[index].Samples) < samples ||
@@ -137,6 +132,41 @@ experiment:
 	}
 
 	return results
+}
+
+func familyFindings(results []FamilyResult) []string {
+	findings := make([]string, 0)
+
+	if len(results) != 2 {
+		return findings
+	}
+
+	first := results[0]
+	second := results[1]
+
+	if first.Report.Summary.Successful > 0 &&
+		second.Report.Summary.Started > 0 &&
+		second.Report.Summary.Successful == 0 {
+		findings = append(findings, fmt.Sprintf(
+			"%s succeeded, but none of the started %s requests succeeded. "+
+				"Inspect the failed phases; this does not establish the responsible component.",
+			first.Family,
+			second.Family,
+		))
+	}
+
+	if second.Report.Summary.Successful > 0 &&
+		first.Report.Summary.Started > 0 &&
+		first.Report.Summary.Successful == 0 {
+		findings = append(findings, fmt.Sprintf(
+			"%s succeeded, but none of the started %s requests succeeded. "+
+				"Inspect the failed phases; this does not establish the responsible component.",
+			second.Family,
+			first.Family,
+		))
+	}
+
+	return findings
 }
 
 func writeFamilyComparison(
@@ -151,7 +181,11 @@ func writeFamilyComparison(
 	}
 
 	for _, result := range comparison.Results {
-		if _, err := fmt.Fprintf(w, "\n=== %s ===\n", result.Family); err != nil {
+		if _, err := fmt.Fprintf(
+			w,
+			"\n=== %s ===\n",
+			result.Family,
+		); err != nil {
 			return err
 		}
 
@@ -160,7 +194,10 @@ func writeFamilyComparison(
 		}
 	}
 
-	if _, err := fmt.Fprintln(w, "\nAddress-family comparison"); err != nil {
+	if _, err := fmt.Fprintln(
+		w,
+		"\nAddress-family comparison",
+	); err != nil {
 		return err
 	}
 
@@ -180,6 +217,16 @@ func writeFamilyComparison(
 			summary.Successful,
 			summary.Started,
 			median,
+		); err != nil {
+			return err
+		}
+	}
+
+	for _, finding := range comparison.Findings {
+		if _, err := fmt.Fprintln(
+			w,
+			"\nFinding:",
+			finding,
 		); err != nil {
 			return err
 		}
@@ -271,7 +318,6 @@ func familyCLI(args []string) int {
 	}
 	defer ipv6.CloseIdleConnections()
 
-	// Refuse rather than silently bypass an applicable proxy.
 	known, used := proxyConfiguration(ipv4, target)
 	if !known || used {
 		fmt.Fprintln(
@@ -323,17 +369,25 @@ func familyCLI(args []string) int {
 			{
 				Family: "ipv4",
 				Report: buildReport(
-					target, startedAt, config, runs[0],
+					target,
+					startedAt,
+					config,
+					runs[0],
 				),
 			},
 			{
 				Family: "ipv6",
 				Report: buildReport(
-					target, startedAt, config, runs[1],
+					target,
+					startedAt,
+					config,
+					runs[1],
 				),
 			},
 		},
 	}
+
+	comparison.Findings = familyFindings(comparison.Results)
 
 	if err := writeFamilyComparison(
 		os.Stdout,

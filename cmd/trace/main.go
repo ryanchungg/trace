@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,9 +43,9 @@ func probe(
 	return result, err
 }
 
-// run executes one probe at a time.
-// The parent context controls the entire run.
-// Each child context controls one probe.
+// Execute one probe at a time.
+// The parent context controls the run.
+// Each child context controls an individual request.
 func run(
 	ctx context.Context,
 	client *http.Client,
@@ -63,7 +62,6 @@ func run(
 			break
 		}
 
-		// Wait between requests, but allow cancellation during the wait.
 		if number > 1 {
 			timer := time.NewTimer(interval)
 
@@ -84,7 +82,6 @@ func run(
 		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 		result, err := probe(probeCtx, client, target)
 
-		// Capture parent cancellation before canceling the child ourselves.
 		parentErr := ctx.Err()
 		cancel()
 
@@ -113,7 +110,6 @@ func median(values []time.Duration) time.Duration {
 		return 0
 	}
 
-	// Sort a copy so the caller's sample ordering stays unchanged.
 	sorted := append([]time.Duration(nil), values...)
 	sort.Slice(sorted, func(i, j int) bool {
 		return sorted[i] < sorted[j]
@@ -124,86 +120,38 @@ func median(values []time.Duration) time.Duration {
 		return sorted[middle]
 	}
 
-	// Avoid adding two potentially large durations.
 	return sorted[middle-1] +
 		(sorted[middle]-sorted[middle-1])/2
 }
 
-func printReport(w io.Writer, report Run) {
-	var successful []time.Duration
-	errorsCount := 0
-
-	for _, sample := range report.Samples {
-		if sample.Err != nil {
-			errorsCount++
-			fmt.Fprintf(
-				w,
-				"Sample %d: ERROR after %s: %v\n",
-				sample.Number,
-				sample.Result.Elapsed.Round(time.Millisecond),
-				sample.Err,
-			)
-			continue
-		}
-
-		successful = append(successful, sample.Result.Elapsed)
-
-		fmt.Fprintf(
-			w,
-			"Sample %d: HTTP %d, %s, %d bytes read\n",
-			sample.Number,
-			sample.Result.StatusCode,
-			sample.Result.Elapsed.Round(time.Millisecond),
-			sample.Result.BytesRead,
-		)
-	}
-
-	fmt.Fprintln(w, "\nSummary")
-	fmt.Fprintf(w, "Requested: %d\n", report.Requested)
-	fmt.Fprintf(w, "Started: %d\n", len(report.Samples))
-	fmt.Fprintf(w, "Successful: %d\n", len(successful))
-	fmt.Fprintf(w, "Failed: %d\n", errorsCount-report.Canceled)
-	fmt.Fprintf(w, "Canceled: %d\n", report.Canceled)
-	fmt.Fprintf(w, "Never started: %d\n",
-		report.Requested-len(report.Samples))
-
-	if len(successful) > 0 {
-		minimum, maximum := successful[0], successful[0]
-		for _, elapsed := range successful[1:] {
-			if elapsed < minimum {
-				minimum = elapsed
-			}
-			if elapsed > maximum {
-				maximum = elapsed
-			}
-		}
-
-		fmt.Fprintf(w, "Successful-sample latency (n=%d):\n",
-			len(successful))
-		fmt.Fprintf(w, "  Median: %s\n",
-			median(successful).Round(time.Millisecond))
-		fmt.Fprintf(w, "  Range: %s to %s\n",
-			minimum.Round(time.Millisecond),
-			maximum.Round(time.Millisecond))
-	}
-
-	if report.StopErr != nil {
-		fmt.Fprintf(w, "Run stopped: %v\n", report.StopErr)
-	}
-}
-
-// Returning an exit code lets deferred cleanup finish before os.Exit.
 func cli() int {
-	samples := flag.Int("samples", 5, "number of requests (1–100)")
-	interval := flag.Duration("interval", 250*time.Millisecond,
-		"pause after each request")
-	timeout := flag.Duration("timeout", 5*time.Second,
-		"maximum duration of one request")
-	deadline := flag.Duration("deadline", 30*time.Second,
-		"maximum duration of the whole run")
-	format := flag.String("format", "text", "output format: text or json")
-	savePath := flag.String("save", "", "save a JSON report without overwriting")
+	samples := flag.Int(
+		"samples", 5,
+		"number of requests (1–100)",
+	)
+	interval := flag.Duration(
+		"interval", 250*time.Millisecond,
+		"pause after each request",
+	)
+	timeout := flag.Duration(
+		"timeout", 5*time.Second,
+		"maximum duration of one request",
+	)
+	deadline := flag.Duration(
+		"deadline", 30*time.Second,
+		"maximum duration of the whole run",
+	)
+	format := flag.String(
+		"format", "text",
+		"output format: text or json",
+	)
+	savePath := flag.String(
+		"save", "",
+		"save a JSON report without overwriting",
+	)
+
 	flag.Parse()
+
 	if *format != "text" && *format != "json" {
 		fmt.Fprintln(os.Stderr, "--format must be text or json")
 		return 2
@@ -212,45 +160,67 @@ func cli() int {
 	if flag.NArg() != 1 ||
 		*samples < 1 || *samples > 100 ||
 		*interval < 0 || *timeout <= 0 || *deadline <= 0 {
-		fmt.Fprintln(os.Stderr,
-			"Usage: trace [--samples 5] [--timeout 5s] "+
-				"[--deadline 30s] [--interval 250ms] <url>")
+		fmt.Fprintln(
+			os.Stderr,
+			"Usage: trace check [--samples 5] [--timeout 5s] "+
+				"[--deadline 30s] [--interval 250ms] <url>",
+		)
 		return 2
 	}
 
 	target := flag.Arg(0)
 	parsed, err := url.Parse(target)
+
 	if err != nil ||
 		parsed.Hostname() == "" ||
 		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
 		parsed.User != nil {
-		fmt.Fprintln(os.Stderr,
-			"Provide an http:// or https:// URL without embedded credentials.")
+		fmt.Fprintln(
+			os.Stderr,
+			"Provide an HTTP/HTTPS URL without embedded credentials.",
+		)
 		return 2
 	}
 
 	signalCtx, stop := signal.NotifyContext(
-		context.Background(), os.Interrupt)
+		context.Background(),
+		os.Interrupt,
+	)
 	defer stop()
 
 	ctx, cancel := context.WithTimeout(signalCtx, *deadline)
 	defer cancel()
 
-	// Fresh connections keep samples from silently sharing a connection.
 	client := newDiagnosticClient()
 	defer client.CloseIdleConnections()
 
-	fmt.Fprintf(os.Stderr, "Running up to %d samples...\n", *samples)
+	fmt.Fprintf(
+		os.Stderr,
+		"Running up to %d samples...\n",
+		*samples,
+	)
 
 	startedAt := time.Now()
-	report := run(ctx, client, target, *samples, *interval, *timeout)
+	report := run(
+		ctx,
+		client,
+		target,
+		*samples,
+		*interval,
+		*timeout,
+	)
 
-	saved := buildReport(target, startedAt, ReportConfig{
-		Samples:    *samples,
-		IntervalUS: interval.Microseconds(),
-		TimeoutUS:  timeout.Microseconds(),
-		DeadlineUS: deadline.Microseconds(),
-	}, report)
+	saved := buildReport(
+		target,
+		startedAt,
+		ReportConfig{
+			Samples:    *samples,
+			IntervalUS: interval.Microseconds(),
+			TimeoutUS:  timeout.Microseconds(),
+			DeadlineUS: deadline.Microseconds(),
+		},
+		report,
+	)
 
 	if err := writeReport(os.Stdout, saved, *format); err != nil {
 		fmt.Fprintln(os.Stderr, "Write report:", err)
@@ -271,38 +241,22 @@ func cli() int {
 	if errors.Is(report.StopErr, context.DeadlineExceeded) {
 		return 1
 	}
+
 	for _, sample := range report.Samples {
 		if sample.Err != nil {
 			return 1
 		}
 	}
+
 	return 0
-}
-
-func main() {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "family":
-			os.Exit(familyCLI(os.Args[2:]))
-
-		case "watch":
-			os.Exit(watchCLI(os.Args[2:]))
-
-		case "compare":
-			os.Exit(compareCLI(os.Args[2:]))
-
-		case "check":
-			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
-		}
-	}
-
-	os.Exit(cli())
 }
 
 func compareCLI(args []string) int {
 	if len(args) != 2 {
-		fmt.Fprintln(os.Stderr,
-			"Usage: trace compare <before.json> <after.json>")
+		fmt.Fprintln(
+			os.Stderr,
+			"Usage: trace compare <before.json> <after.json>",
+		)
 		return 2
 	}
 
@@ -324,4 +278,31 @@ func compareCLI(args []string) int {
 	}
 
 	return 0
+}
+
+func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version":
+			if err := writeVersion(os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(2)
+			}
+			return
+
+		case "family":
+			os.Exit(familyCLI(os.Args[2:]))
+
+		case "watch":
+			os.Exit(watchCLI(os.Args[2:]))
+
+		case "compare":
+			os.Exit(compareCLI(os.Args[2:]))
+
+		case "check":
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+		}
+	}
+
+	os.Exit(cli())
 }

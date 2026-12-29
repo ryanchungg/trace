@@ -1,0 +1,8 @@
+
+/trace
+/bin/
+/dist/
+/profiles/
+*.test
+*.prof
+.DS_Store
